@@ -1,0 +1,112 @@
+# RE:女娲石
+
+让微信通知栏变成「会话窗口」的 LSPosed 模块：通知里显示该会话最近的完整消息（包括自己发出的），并且可以直接在通知栏回复，回复按钮可以反复使用。
+
+> 仅经过微信 8.0.80（versionCode 3220）实测。微信内部类名随版本混淆变化，其它版本可能无法注入；注入失败时不会影响微信本身。
+
+## 功能
+
+- **对话式通知**：同一条通知按时间顺序显示该会话最近的消息，而不是只显示最后一条。
+- **包含自己的消息**：在通知栏回复成功后，发出的内容也会出现在通知里。
+- **直接回复**：通知上的「回复」按钮复用微信自己的车载回复通道，文字会真正发到微信对话里。
+- **可重复回复**：发送后按钮保留，可以连续回复多条。
+- **群聊区分**：标题显示群名称，每条消息上方显示发送人昵称。
+- **干净的会话边界**：通知被划掉（或在微信里读过被清除）后，历史清空；该联系人再来消息时从新消息开始，不会带入旧记录。
+
+## 实现原理
+
+模块基于 [libxposed](https://github.com/libxposed) API 102，通过 LSPosed 注入微信进程，作用域只有 `com.tencent.mm`。
+
+### 1. 类加载器
+
+微信 8.0.80 使用 Tinker 热修复，运行时类来自 `DelegateLastClassLoader`，而不是 LSPosed 传入的 APK 类加载器。因此：
+
+- 框架类（`Application.onCreate`、`NotificationManager.notify`、`PendingIntent.getActivity` 等）在 base loader 上 hook；
+- 微信自身的混淆类必须在 `Application.onCreate` 执行后，用 `application.getClassLoader()` 解析并 hook。
+
+### 2. 回复通道：复用微信的车载回复
+
+微信只在车载模式下才在通知上挂 `CarExtender` 的回复通道。模块把车载模式开关（不同版本的混淆类，如 `ys1.a` 的 `c`/`d`/`b`）的返回值固定为 `true`，微信便会自己创建带 `RemoteInput`（结果 key 为 `key_voice_reply_text`）的回复 action。
+
+随后模块用自己的 **mutable 代理 PendingIntent** 替换该 action：
+
+1. SystemUI 把用户输入通过 `RemoteInput` 回填到代理 Intent；
+2. 模块的广播接收器取出文字；
+3. 把结果转发给微信原本的回复 PendingIntent（`PendingIntent.send(context, 0, fill)`）。
+
+文字最终由微信自己的 `MMAutoMessageReplyReceiver` 处理，和车载回复走同一条路径。
+
+### 3. 兜底发送
+
+如果某条通知没有车载回复通道，模块会从 `contentIntent` 中取出会话标识（`Chat_User` 等，通过 hook `PendingIntent.getActivity` 记录），反射调用 `com.tencent.mm.plugin.auto.service.MMAutoMessageReplyReceiver.onReceive`。必要时先初始化微信的 `MMKernel` 与服务管理器。
+
+### 4. 对话式通知重建
+
+- 以 `(tag, id)` 为键维护每个会话的消息列表；
+- 新消息从通知的 `EXTRA_TITLE` / `EXTRA_TEXT` 解析：群聊按 `昵称: 内容` 拆分发送人，单聊标题即联系人；
+- 自己发送的消息在发送成功后追加；
+- 用 `Notification.Builder.recoverBuilder(context, 微信原始通知)` 加上 `MessagingStyle` 重建通知：
+  - 头像使用原始通知的 `largeIcon`；
+  - 群聊设置 `setGroupConversation(true)` 和群名作为会话标题，避免系统把最后一条消息的发送人当成标题；
+  - 单聊标题缺失时从 ticker（`昵称: 内容`）中补全；
+  - 显式写入 content title，防止 `MessagingStyle` 抹掉会话名；
+- 每次重建前用 `NotificationManager.getActiveNotifications()` 判断原卡片是否还在通知栏：已被划掉或读掉就丢弃历史，避免旧消息泄漏到新通知里。
+
+### 5. 结束转圈与发送失败处理
+
+SystemUI 在应用重发同一条通知之前会一直显示回复的加载动画。模块在用户提交回复后总是重发该通知（带 `FLAG_ONLY_ALERT_ONCE`）：
+
+- 发送成功：把这条消息加入会话历史；
+- 发送失败（目标 PendingIntent 失效、接收器异常等）：只重发通知停止转圈，不写入历史，用户可再次点击回复重试；
+- 重发时保留回复 action，按钮不会消失。
+
+## 兼容性
+
+| 项目 | 要求 |
+| --- | --- |
+| 微信 | 8.0.80（versionCode 3220）实测通过 |
+| Android | 13 及以上（minSdk 33） |
+| 框架 | LSPosed（libxposed API 102） |
+
+## 构建
+
+需要 JDK 17 与 Android SDK（compileSdk 37）：
+
+```bash
+export ANDROID_HOME=/path/to/android-sdk
+./gradlew assembleRelease
+```
+
+产物：`build/outputs/apk/release/RE-nuwashi-release.apk`。
+
+发布签名可以通过 Gradle 属性提供：
+
+```bash
+./gradlew assembleRelease \
+  -PRELEASE_STORE_FILE=/path/to/keystore \
+  -PRELEASE_STORE_PASSWORD=... \
+  -PRELEASE_KEY_ALIAS=... \
+  -PRELEASE_KEY_PASSWORD=...
+```
+
+或使用 `-PreleaseSigningFile=/path/to/keystore.properties`（键名：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）。
+
+## 安装与使用
+
+1. 在 LSPosed 中安装并启用本模块，作用域勾选「微信」；
+2. 强制停止微信后重新打开，保持后台；
+3. 收到消息后下拉通知，即可看到会话内容与「回复」按钮。
+
+## 已知限制
+
+- 仅针对实测的微信版本适配；微信更新后混淆类名可能变化，此时模块静默失效，微信不受影响。
+- 通知表现层由模块重建，个别 ROM 的通知样式可能与原生略有差异。
+- 发送是否真正成功以微信接收器是否正常处理为准，模块无法感知微信内部的网络发送结果。
+
+## 免责声明
+
+本项目仅供学习与个人研究使用，与腾讯公司无关。使用第三方模块修改微信行为存在账号风控风险，请自行评估并承担后果。
+
+## License
+
+[MIT](LICENSE)

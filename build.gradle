@@ -1,0 +1,70 @@
+buildscript {
+	ext.gradle_version = '9.1.1'
+
+	repositories {
+		google()
+		mavenCentral()
+	}
+
+	dependencies {
+		classpath "com.android.tools.build:gradle:$gradle_version"
+	}
+}
+
+def releaseSigningKeys = ['RELEASE_STORE_FILE', 'RELEASE_STORE_PASSWORD', 'RELEASE_KEY_ALIAS', 'RELEASE_KEY_PASSWORD']
+// Local signing material may be kept in a properties file (-PreleaseSigningFile=...) so the
+// passwords never have to be passed on the command line.
+def releaseSigning = releaseSigningKeys.collectEntries { key -> [(key): providers.gradleProperty(key).orNull] }
+def releaseSigningFile = providers.gradleProperty('releaseSigningFile').orNull
+if (releaseSigningFile != null) {
+	def local = new Properties()
+	file(releaseSigningFile).withInputStream { local.load(it) }
+	releaseSigning.RELEASE_STORE_FILE = releaseSigning.RELEASE_STORE_FILE ?: local.getProperty('storeFile')
+	releaseSigning.RELEASE_STORE_PASSWORD = releaseSigning.RELEASE_STORE_PASSWORD ?: local.getProperty('storePassword')
+	releaseSigning.RELEASE_KEY_ALIAS = releaseSigning.RELEASE_KEY_ALIAS ?: local.getProperty('keyAlias')
+	releaseSigning.RELEASE_KEY_PASSWORD = releaseSigning.RELEASE_KEY_PASSWORD ?: local.getProperty('keyPassword')
+}
+def releaseSigningConfigured = releaseSigningKeys.every { releaseSigning[it] != null }
+
+apply plugin: 'com.android.application'
+
+android {
+	namespace 'com.wxquickreply'
+	compileSdk 37
+	compileSdkMinor 2
+
+	defaultConfig {
+		applicationId 'com.wxquickreply'
+		minSdk 33
+		targetSdk 34
+		versionCode 1
+		versionName '1.0'
+	}
+
+	compileOptions {
+		sourceCompatibility JavaVersion.VERSION_17
+		targetCompatibility JavaVersion.VERSION_17
+	}
+
+	signingConfigs {
+		release {
+			if (releaseSigningConfigured) {
+				storeFile file(releaseSigning.RELEASE_STORE_FILE)
+				storePassword releaseSigning.RELEASE_STORE_PASSWORD
+				keyAlias releaseSigning.RELEASE_KEY_ALIAS
+				keyPassword releaseSigning.RELEASE_KEY_PASSWORD
+			}
+		}
+	}
+
+	buildTypes {
+		release {
+			minifyEnabled false
+			signingConfig signingConfigs.release
+		}
+	}
+}
+
+dependencies {
+	compileOnly 'io.github.libxposed:api:102.0.0'
+}

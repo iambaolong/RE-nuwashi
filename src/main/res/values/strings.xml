@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+	<string name="app_name">RE:女娲石</string>
+	<string name="xposed_description">让微信通知栏显示完整对话，并支持直接回复。</string>
+</resources>
