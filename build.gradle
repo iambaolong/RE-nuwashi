@@ -12,11 +12,11 @@ buildscript {
 }
 
 def releaseSigningKeys = ['RELEASE_STORE_FILE', 'RELEASE_STORE_PASSWORD', 'RELEASE_KEY_ALIAS', 'RELEASE_KEY_PASSWORD']
-// Local signing material may be kept in a properties file (-PreleaseSigningFile=...) so the
-// passwords never have to be passed on the command line.
+// The signing material ships with the repository, so a fresh clone builds an installable release APK with no
+// extra setup. Anything passed on the command line (-PRELEASE_...) or via -PreleaseSigningFile wins over it.
 def releaseSigning = releaseSigningKeys.collectEntries { key -> [(key): providers.gradleProperty(key).orNull] }
-def releaseSigningFile = providers.gradleProperty('releaseSigningFile').orNull
-if (releaseSigningFile != null) {
+def releaseSigningFile = providers.gradleProperty('releaseSigningFile').getOrElse('keystore/keystore.properties')
+if (file(releaseSigningFile).isFile()) {
 	def local = new Properties()
 	file(releaseSigningFile).withInputStream { local.load(it) }
 	releaseSigning.RELEASE_STORE_FILE = releaseSigning.RELEASE_STORE_FILE ?: local.getProperty('storeFile')

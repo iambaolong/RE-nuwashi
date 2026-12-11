@@ -79,16 +79,16 @@ SystemUI 在应用重发同一条通知之前会一直显示回复的加载动�
 
 ## 构建
 
-需要 JDK 17 与 Android SDK（compileSdk 37）：
+需要 JDK 17 与 Android SDK（compileSdk 37）。签名材料已随仓库提供，clone 后直接构建即可：
 
 ```bash
 export ANDROID_HOME=/path/to/android-sdk
 ./gradlew assembleRelease
 ```
 
-产物：`build/outputs/apk/release/RE-nuwashi-release.apk`。
+产物：`build/outputs/apk/release/RE-nuwashi-release.apk`，已签名，可直接覆盖安装已发布版本。
 
-发布签名可以通过 Gradle 属性提供：
+需要换成自己的签名时，用 Gradle 属性覆盖：
 
 ```bash
 ./gradlew assembleRelease \
@@ -98,9 +98,9 @@ export ANDROID_HOME=/path/to/android-sdk
   -PRELEASE_KEY_PASSWORD=...
 ```
 
-或使用 `-PreleaseSigningFile=/path/to/keystore.properties`（键名：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）。
+或用 `-PreleaseSigningFile=/path/to/keystore.properties`（键名：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）。
 
-仓库附带已发布版本的签名文件 `keystore/release.jks`（别名 `wxquickreply`），用它签出的 APK 可以直接覆盖安装已发布版本。口令不在仓库中。
+仓库内的签名文件是 `keystore/release.jks`（别名 `wxquickreply`），口令写在 `keystore/keystore.properties`。仓库是公开的，这意味着任何人都能签出可覆盖安装到已装本模块设备上的包，只应在自己控制的设备上使用。
 
 ## 安装与使用
 
