@@ -11,6 +11,7 @@
 - **直接回复**：通知上的「回复」按钮复用微信自己的车载回复通道，文字会真正发到微信对话里。
 - **可重复回复**：发送后按钮保留，可以连续回复多条。
 - **群聊区分**：标题显示群名称，每条消息上方显示发送人昵称。
+- **未读通知不被清除**：打开微信只是进入会话列表时，微信会顺手清掉通知栏；模块会保留没点开过的会话通知，只有真正进入该会话才清除。
 - **干净的会话边界**：通知被划掉（或在微信里读过被清除）后，历史清空；该联系人再来消息时从新消息开始，不会带入旧记录。
 
 ## 实现原理
@@ -53,12 +54,20 @@
 - 每次重建前用 `NotificationManager.getActiveNotifications()` 判断原卡片是否还在通知栏：已被划掉或读掉就丢弃历史，避免旧消息泄漏到新通知里。
 
 ### 5. 结束转圈与发送失败处理
-
 SystemUI 在应用重发同一条通知之前会一直显示回复的加载动画。模块在用户提交回复后总是重发该通知（带 `FLAG_ONLY_ALERT_ONCE`）：
 
 - 发送成功：把这条消息加入会话历史；
 - 发送失败（目标 PendingIntent 失效、接收器异常等）：只重发通知停止转圈，不写入历史，用户可再次点击回复重试；
 - 重发时保留回复 action，按钮不会消失。
+
+### 6. 保留未读通知
+
+实测微信 8.0.80 在 `LauncherUI.onResume` 里会遍历自己的通知队列并逐条 `NotificationManager.cancel`，因此只要打开微信（甚至没进任何会话），通知栏就会被清空。模块的处理方式：
+
+- 在 `NotificationManager.notify` 中记录每张会话通知的 `id → talker` 对应关系；
+- hook `NotificationManager.cancel(String,int)` / `cancel(int)`，对「还没点开过的会话」的通知直接吞掉这次取消；
+- 「已读」信号挂微信自己的两个入口：`com.tencent.mm.booter.notification.x.h(talker)`（会话未读清零时触发）和 `com.tencent.mm.ui.LauncherUI.startChatting(talker, …)`；从列表进入的聊天页不是独立的 Activity，而是 `LauncherUI` 里的一个页面，所以从最近任务回到已打开的会话时，恢复的是 `LauncherUI`。模块在点进会话时记下 talker，在 `LauncherUI` 下一次暂停或恢复时通过 `getCurrentFragmet()` 把当前页面与该 talker 绑定；之后只要 `LauncherUI` 恢复时最上层仍是这个聊天页，就视为正在查看该会话，清除对应通知。命中后按 `talker` 字符串和微信自己的规则（会话通知 id 就是 `talker.hashCode()`）双向匹配，主动取消对应通知；
+- 由于通知可能由 `:push` 进程发出、而取消发生在主进程，这份 `id → talker` 状态会写入微信私有目录下的一个小文件，且每次读写都重新读盘，保证跨进程可见。
 
 ## 兼容性
 
@@ -91,6 +100,8 @@ export ANDROID_HOME=/path/to/android-sdk
 
 或使用 `-PreleaseSigningFile=/path/to/keystore.properties`（键名：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）。
 
+仓库附带已发布版本的签名文件 `keystore/release.jks`（别名 `wxquickreply`），用它签出的 APK 可以直接覆盖安装已发布版本。口令不在仓库中。
+
 ## 安装与使用
 
 1. 在 LSPosed 中安装并启用本模块，作用域勾选「微信」；
@@ -102,6 +113,7 @@ export ANDROID_HOME=/path/to/android-sdk
 - 仅针对实测的微信版本适配；微信更新后混淆类名可能变化，此时模块静默失效，微信不受影响。
 - 通知表现层由模块重建，个别 ROM 的通知样式可能与原生略有差异。
 - 发送是否真正成功以微信接收器是否正常处理为准，模块无法感知微信内部的网络发送结果。
+- 「保留未读通知」以是否进入过该会话为准：在会话列表里长按「标为已读」，或消息在其它设备上被读过，通知仍会保留，直到在手机上打开该会话。
 
 ## 免责声明
 

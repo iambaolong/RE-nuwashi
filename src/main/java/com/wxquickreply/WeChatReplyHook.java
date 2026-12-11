@@ -1,5 +1,6 @@
 package com.wxquickreply;
 
+import android.app.Activity;
 import android.app.Application;
 import android.app.Notification;
 import android.app.Notification.Action;
@@ -18,13 +19,24 @@ import android.os.Bundle;
 import android.text.TextUtils;
 import android.util.Log;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import io.github.libxposed.api.XposedInterface;
@@ -115,6 +127,30 @@ final class WeChatReplyHook {
 				}
 			};
 
+	private static final int MAX_TRACKED_NOTIFICATIONS = 32;
+	/**
+	 * WeChat clears a conversation card as soon as its list becomes visible, even when the message was never read.
+	 * Cards are therefore remembered per notification id together with their talker, and only released once that
+	 * conversation has actually been opened. The state lives in a file because the card may be posted by the push
+	 * process while the cancel happens in the main process.
+	 */
+	private static final LinkedHashMap<Integer, TrackedNotification> sTrackedNotifications =
+			new LinkedHashMap<Integer, TrackedNotification>(MAX_TRACKED_NOTIFICATIONS, 0.75f, true) {
+				@Override protected boolean removeEldestEntry(final Map.Entry<Integer, TrackedNotification> eldest) {
+					return size() > MAX_TRACKED_NOTIFICATIONS;
+				}
+			};
+	/** Ids we are clearing ourselves; the cancel hook has to let those through. */
+	private static final Set<Integer> sSelfCancelledIds = new HashSet<>();
+	private static final String NOTIFICATION_STATE_FILE = ".wxquickreply.notifications";
+	private static Class<?> sLauncherClass;
+	private static Class<?> sChatScreenClass;
+	private static Method sCurrentScreen;
+	/** The chat screen LauncherUI shows, the talker it was opened for, and the talker last tapped in the list. */
+	private static Object sShownChatScreen;
+	private static String sShownChatTalker;
+	private static String sPendingChatTalker;
+
 	private WeChatReplyHook() {}
 
 	static void install(final XposedModule module, final ClassLoader loader) {
@@ -122,6 +158,7 @@ final class WeChatReplyHook {
 		hookApplicationCreate(module);
 		hookPendingIntentBuilders(module);
 		hookNotify(module);
+		hookNotificationCancel(module);
 	}
 
 	/** WeChat classes must be resolved and hooked through the loader its running code actually uses. */
@@ -137,6 +174,7 @@ final class WeChatReplyHook {
 		sGatesReady = hookCarModeGates(module, loader);
 		sReplyReceiverClass = resolveReplyReceiver(loader);
 		hookResultHelper(module, loader);
+		hookConversationOpen(module, loader);
 	}
 
 	private static Class<?> resolveReplyReceiver(final ClassLoader loader) {
@@ -283,6 +321,238 @@ final class WeChatReplyHook {
 		}
 	}
 
+	/**
+	 * WeChat drops every message card while its conversation list is being shown, which also removes cards whose
+	 * messages were never read. A card is therefore only allowed to be cancelled once its own chat was opened.
+	 */
+	private static void hookNotificationCancel(final XposedModule module) {
+		try {
+			final Method tagged = NotificationManager.class.getDeclaredMethod(
+					"cancel", String.class, int.class);
+			module.hook(tagged).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+				if (keepUnreadChatNotification((int) chain.getArgs().get(1))) return null;
+				return chain.proceed(chain.getArgs().toArray());
+			});
+		} catch (final Throwable failure) {
+			module.log(Log.ERROR, TAG, "hook NotificationManager.cancel(tag,id) failed", failure);
+		}
+		try {
+			final Method byId = NotificationManager.class.getDeclaredMethod("cancel", int.class);
+			module.hook(byId).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+				if (keepUnreadChatNotification((int) chain.getArgs().get(0))) return null;
+				return chain.proceed(chain.getArgs().toArray());
+			});
+		} catch (final Throwable failure) {
+			module.log(Log.ERROR, TAG, "hook NotificationManager.cancel(id) failed", failure);
+		}
+	}
+
+	/**
+	 * A chat opened from the conversation list is not an activity of its own: LauncherUI shows it as one of its
+	 * screens. Returning from the recents screen therefore resumes LauncherUI, whose own resume clears every card.
+	 * The screen on top is tied to the talker the chat was opened for, so a resume with that same screen on top
+	 * means the chat is being looked at again. WeChat reads the same screen through getCurrentFragmet() and tests
+	 * it against BaseChattingUIFragment to tell whether a chat is showing.
+	 */
+	private static void hookLauncherLifecycle(final XposedModule module, final ClassLoader loader) {
+		try {
+			sLauncherClass = Class.forName("com.tencent.mm.ui.LauncherUI", false, loader);
+			sChatScreenClass = Class.forName("com.tencent.mm.ui.chatting.BaseChattingUIFragment", false, loader);
+			sCurrentScreen = sLauncherClass.getDeclaredMethod("getCurrentFragmet");
+		} catch (final Throwable failure) {
+			module.log(Log.ERROR, TAG, "LauncherUI lookup failed", failure);
+			return;
+		}
+		for (final String moment : new String[] {"onPause", "onResume"}) {
+			try {
+				final Method lifecycle = sLauncherClass.getDeclaredMethod(moment);
+				module.hook(lifecycle).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+					final Object result = chain.proceed(chain.getArgs().toArray());
+					try {
+						trackShownChat(chain.getThisObject(), moment);
+					} catch (final Throwable failure) {
+						Log.w(TAG, "tracking the chat on screen failed at " + moment, failure);
+					}
+					return result;
+				});
+			} catch (final Throwable failure) {
+				module.log(Log.WARN, TAG, "hook LauncherUI." + moment + " failed", failure);
+			}
+		}
+		module.log(Log.INFO, TAG, "LauncherUI lifecycle hook installed");
+	}
+
+	/** Keeps the chat screen LauncherUI is showing tied to the talker its chat was opened for. */
+	private static void trackShownChat(final Object launcher, final String moment)
+			throws IllegalAccessException, InvocationTargetException {
+		final Object screen = sCurrentScreen.invoke(launcher);
+		final boolean chatOnTop = screen != null && sChatScreenClass.isInstance(screen);
+		final String tapped = sPendingChatTalker;
+		sPendingChatTalker = null;
+		if (!chatOnTop) {
+			// The conversation list, or anything else, replaced the chat: the tie to its talker no longer holds.
+			sShownChatScreen = null;
+			sShownChatTalker = null;
+			return;
+		}
+		if (screen != sShownChatScreen) {
+			// Another chat screen took over. Its talker is only known when it is the one that was just tapped.
+			sShownChatScreen = tapped == null ? null : screen;
+			sShownChatTalker = tapped;
+			if (tapped != null) Log.i(TAG, "chat on screen " + tapped + " at LauncherUI." + moment);
+		}
+		if (sShownChatTalker != null && "onResume".equals(moment)) {
+			markChatOpened(sShownChatTalker, "LauncherUI.onResume");
+		}
+	}
+
+	/** Remembers the talker of a freshly posted chat card; a new message makes it unread again. */
+	private static void trackChatNotification(final int id, final String talker) {
+		synchronized (sTrackedNotifications) {
+			readNotificationState();
+			final TrackedNotification existing = sTrackedNotifications.get(id);
+			if (existing != null && talker.equals(existing.talker) && !existing.opened) return;
+			sTrackedNotifications.remove(id);
+			sTrackedNotifications.put(id, new TrackedNotification(id, talker));
+			writeNotificationState();
+		}
+		Log.i(TAG, "tracked notification " + id + " -> " + talker);
+	}
+
+	/** Whether this cancel targets a chat card whose conversation has not been opened yet. */
+	private static boolean keepUnreadChatNotification(final int id) {
+		synchronized (sSelfCancelledIds) {
+			if (sSelfCancelledIds.contains(id)) return false;
+		}
+		synchronized (sTrackedNotifications) {
+			readNotificationState();
+			final TrackedNotification tracked = sTrackedNotifications.get(id);
+			if (tracked == null || tracked.opened) return false;
+			Log.i(TAG, "keeping unread notification " + id + " for " + tracked.talker);
+			return true;
+		}
+	}
+
+	/**
+	 * One of WeChat's read entry points fired for this talker; its card may go away now. The entry point is named in
+	 * the log so a missed clear can be traced to the signal that did or did not arrive.
+	 */
+	private static void markChatOpened(final String talker, final String signal) {
+		final List<Integer> ids = new ArrayList<>();
+		final int derivedId = talker.hashCode();
+		synchronized (sTrackedNotifications) {
+			readNotificationState();
+			for (final TrackedNotification tracked : sTrackedNotifications.values()) {
+				// The card id itself is derived from the talker, so it matches even when the names differ.
+				if (!talker.equals(tracked.talker) && tracked.id != derivedId) continue;
+				tracked.opened = true;
+				ids.add(tracked.id);
+			}
+			if (ids.isEmpty()) {
+				// Nothing tracked locally (the card may have been posted by the push process): trust the id rule.
+				ids.add(derivedId);
+			}
+			writeNotificationState();
+		}
+		Log.i(TAG, "conversation opened " + talker + " via " + signal + ", clearing " + ids);
+		final Context context = sAppContext;
+		if (context == null) return;
+		final NotificationManager manager =
+				(NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+		if (manager == null) return;
+		for (final int id : ids) {
+			synchronized (sSelfCancelledIds) {
+				sSelfCancelledIds.add(id);
+			}
+			try {
+				manager.cancel(id);
+			} catch (final Throwable failure) {
+				Log.w(TAG, "clearing opened notification failed", failure);
+			} finally {
+				synchronized (sSelfCancelledIds) {
+					sSelfCancelledIds.remove(id);
+				}
+			}
+		}
+	}
+
+	/**
+	 * WeChat marks a conversation read in these two places, and both hand over the talker. They are the reliable
+	 * signal that a card may be cleared, because the notification may carry no usable talker of its own.
+	 */
+	private static void hookConversationOpen(final XposedModule module, final ClassLoader loader) {
+		try {
+			final Method read = Class.forName("com.tencent.mm.booter.notification.x", false, loader)
+					.getDeclaredMethod("h", String.class);
+			read.setAccessible(true);
+			module.hook(read).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+				final Object talker = chain.getArgs().get(0);
+				if (talker instanceof String) markChatOpened((String) talker, "x.h");
+				return chain.proceed(chain.getArgs().toArray());
+			});
+			module.log(Log.INFO, TAG, "conversation-read hook installed");
+		} catch (final Throwable failure) {
+			module.log(Log.WARN, TAG, "conversation-read hook failed", failure);
+		}
+		try {
+			final Method startChatting = Class.forName("com.tencent.mm.ui.LauncherUI", false, loader)
+					.getDeclaredMethod("startChatting", String.class, Bundle.class, boolean.class);
+			startChatting.setAccessible(true);
+			module.hook(startChatting).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+				final Object talker = chain.getArgs().get(0);
+				if (talker instanceof String) {
+					// The chat screen this opens is tied to the talker once LauncherUI is next paused or resumed.
+					sPendingChatTalker = (String) talker;
+					markChatOpened((String) talker, "startChatting");
+				}
+				return chain.proceed(chain.getArgs().toArray());
+			});
+			module.log(Log.INFO, TAG, "startChatting hook installed");
+		} catch (final Throwable failure) {
+			module.log(Log.WARN, TAG, "startChatting hook failed", failure);
+		}
+		hookLauncherLifecycle(module, loader);
+	}
+
+	/** State is shared through a file because posting and cancelling may happen in different processes. */
+	private static File notificationStateFile() {
+		final Context context = sAppContext;
+		return context == null ? null : new File(context.getFilesDir(), NOTIFICATION_STATE_FILE);
+	}
+
+	/** Always re-read: another WeChat process may have posted a card since this one last looked. */
+	private static void readNotificationState() {
+		sTrackedNotifications.clear();
+		final File file = notificationStateFile();
+		if (file == null || !file.isFile()) return;
+		try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
+			String line;
+			while ((line = reader.readLine()) != null) {
+				final String[] parts = line.split("\t", 3);
+				if (parts.length != 3) continue;
+				final int id = Integer.parseInt(parts[0]);
+				sTrackedNotifications.put(id, new TrackedNotification(id, parts[2], "1".equals(parts[1])));
+			}
+		} catch (final Throwable ignored) {
+			// A missing or damaged state file only means nothing is remembered yet.
+		}
+	}
+
+	private static void writeNotificationState() {
+		final File file = notificationStateFile();
+		if (file == null) return;
+		final StringBuilder state = new StringBuilder();
+		for (final TrackedNotification tracked : sTrackedNotifications.values()) {
+			state.append(tracked.id).append('\t').append(tracked.opened ? '1' : '0')
+					.append('\t').append(tracked.talker).append('\n');
+		}
+		try (Writer writer = new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8)) {
+			writer.write(state.toString());
+		} catch (final IOException failure) {
+			Log.w(TAG, "notification state save failed", failure);
+		}
+	}
+
 	private static Notification injectReplyAction(final String tag, final int id, final Notification notification) {
 		if (notification == null || notification.extras == null) return null;
 		if (notification.extras.getBoolean(EXTRA_SKIP_REPLY, false)) return null;
@@ -330,6 +600,8 @@ final class WeChatReplyHook {
 	private static ConversationState updateConversation(final String tag, final int id, final Notification source) {
 		final String key = (tag == null ? "" : tag) + '#' + id;
 		final String talker = resolveTalker(source);
+		// Remember the conversation behind this card so WeChat's clear-on-open can be ignored for it.
+		if (talker != null) trackChatNotification(id, talker);
 		final boolean group = talker != null && talker.endsWith(GROUP_TALKER_SUFFIX);
 		String title = text(source.extras.getCharSequence(Notification.EXTRA_TITLE));
 		// 1:1 cards occasionally omit the title, but their ticker ("name: text") still carries the contact.
@@ -789,6 +1061,23 @@ final class WeChatReplyHook {
 		} catch (final Throwable failure) {
 			Log.w(TAG, "service manager init failed", failure);
 			return false;
+		}
+	}
+
+	/** A posted chat card plus the talker it belongs to, and whether that chat has been opened since. */
+	private static final class TrackedNotification {
+		final int id;
+		final String talker;
+		boolean opened;
+
+		TrackedNotification(final int id, final String talker) {
+			this(id, talker, false);
+		}
+
+		TrackedNotification(final int id, final String talker, final boolean opened) {
+			this.id = id;
+			this.talker = talker;
+			this.opened = opened;
 		}
 	}
 
