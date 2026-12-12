@@ -37,9 +37,9 @@
 
 文字最终由微信自己的 `MMAutoMessageReplyReceiver` 处理，和车载回复走同一条路径。
 
-### 3. 兜底发送
+### 3. 没有回复通道时不动通知
 
-如果某条通知没有车载回复通道，模块会从 `contentIntent` 中取出会话标识（`Chat_User` 等，通过 hook `PendingIntent.getActivity` 记录），反射调用 `com.tencent.mm.plugin.auto.service.MMAutoMessageReplyReceiver.onReceive`。必要时先初始化微信的 `MMKernel` 与服务管理器。
+如果某条通知没有车载回复通道，模块不会注入回复按钮，也不会去猜会话标识。早期版本会从 `contentIntent` 里挑一个会话标识，再反射调用 `MMAutoMessageReplyReceiver` 合成回复；但多会话共存时挑错标识就会把回复写进别的对话，因此这条路径已移除。这类通知保持微信原样，点开进入会话即可回复。
 
 ### 4. 对话式通知重建
 

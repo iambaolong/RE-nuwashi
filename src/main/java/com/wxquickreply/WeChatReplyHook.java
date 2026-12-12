@@ -448,10 +448,8 @@ final class WeChatReplyHook {
 				tracked.opened = true;
 				ids.add(tracked.id);
 			}
-			if (ids.isEmpty()) {
-				// Nothing tracked locally (the card may have been posted by the push process): trust the id rule.
-				ids.add(derivedId);
-			}
+			// Only cards that were tracked here are cleared. Cancelling the derived id blindly could remove another
+			// chat's card, which shows up as a missing notification.
 			writeNotificationState();
 		}
 		Log.i(TAG, "conversation opened " + talker + " via " + signal + ", clearing " + ids);
@@ -572,13 +570,10 @@ final class WeChatReplyHook {
 			reply = new Action.Builder(null, REPLY_LABEL, proxyReply(context, id, nativeReply, null, resultKey))
 					.addRemoteInput(input).setAllowGeneratedReplies(true).build();
 		} else {
-			// Fallback: synthesise the reply with the talker read from the notification's content intent.
-			final String talker = resolveTalker(notification);
-			if (talker == null) return null;
-			final RemoteInput input = new RemoteInput.Builder(WECHAT_REPLY_RESULT_KEY)
-					.setAllowFreeFormInput(true).setLabel(REPLY_LABEL).build();
-			reply = new Action.Builder(null, REPLY_LABEL, proxyReply(context, id, null, talker, WECHAT_REPLY_RESULT_KEY))
-					.addRemoteInput(input).setAllowGeneratedReplies(true).build();
+			// Without WeChat's own reply channel there is nothing safe to attach. The synthetic path needs the chat's
+			// talker, and with a wrong one the text lands in another conversation, so the card is left untouched.
+			Log.i(TAG, "no native reply channel on " + id + ", leaving the card untouched");
+			return null;
 		}
 
 		sReplyTag = tag;
@@ -789,34 +784,24 @@ final class WeChatReplyHook {
 		}
 	}
 
+	/**
+	 * The chat a card belongs to. Only the card's own content intent is trusted: picking any intent seen so far
+	 * returns another chat's talker as soon as two cards exist, which clears the wrong card and, on the synthetic
+	 * reply path, types the text into the wrong conversation.
+	 */
 	private static String resolveTalker(final Notification notification) {
-		Intent source = null;
 		final PendingIntent content = notification.contentIntent;
-		if (content != null) {
-			synchronized (sIntentByTarget) {
-				source = sIntentByTarget.get(content);
-			}
+		if (content == null) return null;
+		final Intent source;
+		synchronized (sIntentByTarget) {
+			source = sIntentByTarget.get(content);
 		}
-		if (source == null) {
-			synchronized (sIntentByTarget) {
-				for (final Intent candidate : sIntentByTarget.values())
-					if (isChatIntent(candidate)) source = candidate;
-			}
-		}
-		if (source == null) return null;
-		return extractTalker(source.getExtras());
+		return source == null ? null : extractTalker(source.getExtras());
 	}
 
 	private static String extractTalker(final Bundle extras) {
 		if (extras == null) return null;
 		for (final String key : TALKER_KEYS) {
-			final CharSequence value = readString(extras, key);
-			if (value != null && value.length() > 0) return value.toString();
-		}
-		for (final String key : extras.keySet()) {
-			if (key == null) continue;
-			final String lower = key.toLowerCase(Locale.ROOT);
-			if (!lower.contains("user") && !lower.contains("talker")) continue;
 			final CharSequence value = readString(extras, key);
 			if (value != null && value.length() > 0) return value.toString();
 		}
@@ -830,17 +815,6 @@ final class WeChatReplyHook {
 		} catch (final Throwable ignored) {
 			return null;
 		}
-	}
-
-	private static boolean isChatIntent(final Intent intent) {
-		final Bundle extras = intent.getExtras();
-		if (extras != null) for (final String key : extras.keySet()) {
-			if (key == null) continue;
-			final String lower = key.toLowerCase(Locale.ROOT);
-			if (lower.contains("user") || lower.contains("talker") || lower.contains("chat")) return true;
-		}
-		return intent.getComponent() != null
-				&& intent.getComponent().getClassName().contains("Chatting");
 	}
 
 	/** Keep every non-reply action and expose exactly one reply action. */
@@ -923,7 +897,9 @@ final class WeChatReplyHook {
 		};
 		final IntentFilter filter = new IntentFilter(ACTION_PROXY_REPLY);
 		filter.addDataScheme("id");
-		context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+		// The system sends this intent on our behalf, so it is not addressed to our package and a non-exported
+		// receiver would silently drop every reply.
+		context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED);
 		sProxyReceiver = receiver;
 	}
 
