@@ -16,6 +16,7 @@ import android.content.IntentFilter;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Bundle;
+import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
 import android.util.Log;
 
@@ -31,6 +32,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -104,11 +106,14 @@ final class WeChatReplyHook {
 	/** Armed right before a synthetic dispatch; consumed once by the result helper if it returns nothing. */
 	private static volatile String sPendingReplyText;
 	private static volatile long sPendingReplyAt;
-	/** Last posted chat notification, re-posted after a reply so SystemUI stops its spinner. */
-	private static volatile String sReplyTag;
-	private static volatile int sReplyId = Integer.MIN_VALUE;
-	private static volatile Notification sReplyNotification;
-	private static volatile ConversationState sReplyState;
+	/**
+	 * Every chat notification carrying our reply button, by id. A reply is acknowledged on the card it was typed
+	 * on: acknowledging only the most recently posted card leaves the replied card spinning and shows the text as
+	 * sent on a different chat's card.
+	 */
+	private static final Map<Integer, ReplyCard> sReplyCards = new ConcurrentHashMap<>();
+	/** System flag on a card that was replied to inline; the system then refuses the app's own cancel. */
+	private static final int FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY = 0x10000000;
 	private static final String EXTRA_SKIP_REPLY = "wxquickreply.acknowledged";
 
 	private static final String SELF_NAME = "我";
@@ -331,6 +336,7 @@ final class WeChatReplyHook {
 					"cancel", String.class, int.class);
 			module.hook(tagged).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
 				if (keepUnreadChatNotification((int) chain.getArgs().get(1))) return null;
+				sReplyCards.remove((int) chain.getArgs().get(1));
 				return chain.proceed(chain.getArgs().toArray());
 			});
 		} catch (final Throwable failure) {
@@ -340,6 +346,7 @@ final class WeChatReplyHook {
 			final Method byId = NotificationManager.class.getDeclaredMethod("cancel", int.class);
 			module.hook(byId).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
 				if (keepUnreadChatNotification((int) chain.getArgs().get(0))) return null;
+				sReplyCards.remove((int) chain.getArgs().get(0));
 				return chain.proceed(chain.getArgs().toArray());
 			});
 		} catch (final Throwable failure) {
@@ -419,6 +426,15 @@ final class WeChatReplyHook {
 		Log.i(TAG, "tracked notification " + id + " -> " + talker);
 	}
 
+	/** Whether this app still has a card posted under this tag and id. */
+	private static boolean isCardActive(final NotificationManager manager, final String tag, final int id) {
+		final StatusBarNotification[] posted = manager.getActiveNotifications();
+		if (posted != null) for (final StatusBarNotification card : posted) {
+			if (card.getId() == id && TextUtils.equals(tag, card.getTag())) return true;
+		}
+		return false;
+	}
+
 	/** Whether this cancel targets a chat card whose conversation has not been opened yet. */
 	private static boolean keepUnreadChatNotification(final int id) {
 		synchronized (sSelfCancelledIds) {
@@ -462,8 +478,18 @@ final class WeChatReplyHook {
 			synchronized (sSelfCancelledIds) {
 				sSelfCancelledIds.add(id);
 			}
+			final ReplyCard card = sReplyCards.get(id);
 			try {
 				manager.cancel(id);
+				// The system keeps a card that was replied to inline; posting it again without that mark may release it.
+				if (card != null && isCardActive(manager, card.tag, id)) {
+					Log.w(TAG, "card " + id + " is still shown after cancel, posting it again to release it");
+					manager.notify(card.tag, id, card.notification);
+					manager.cancel(id);
+				}
+				if (isCardActive(manager, card == null ? null : card.tag, id)) {
+					Log.w(TAG, "card " + id + " is still shown after cancel");
+				}
 			} catch (final Throwable failure) {
 				Log.w(TAG, "clearing opened notification failed", failure);
 			} finally {
@@ -576,18 +602,14 @@ final class WeChatReplyHook {
 			return null;
 		}
 
-		sReplyTag = tag;
-		sReplyId = id;
-		sReplyState = null;
-
 		// WeChat only shows the newest message; rebuild the notification as a conversation transcript.
 		final boolean chat = nativeReply != null || isChatTicker(notification.tickerText);
 		final ConversationState state = chat ? updateConversation(tag, id, notification) : null;
 		final Notification decorated = state == null ? null : renderConversation(context, state, notification);
 		final Notification target = decorated != null ? decorated : notification;
 		target.actions = mergeReplyAction(target.actions, reply);
-		sReplyNotification = target;
-		sReplyState = state;
+		target.flags &= ~FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY;
+		sReplyCards.put(id, new ReplyCard(id, tag, target, state));
 		return target;
 	}
 
@@ -745,13 +767,13 @@ final class WeChatReplyHook {
 	 * SystemUI keeps the inline-reply spinner until the owning app re-posts the notification. Re-post the same
 	 * notification including our own message and the reply action, so it can be replied to again.
 	 */
-	private static void acknowledgeReply(final Context context, final CharSequence reply) {
-		final Notification notification = sReplyNotification;
-		final int id = sReplyId;
-		if (notification == null || id == Integer.MIN_VALUE) return;
+	private static void acknowledgeReply(final Context context, final int id, final CharSequence reply) {
+		final ReplyCard card = sReplyCards.get(id);
+		final Notification notification = card == null ? null : card.notification;
+		if (notification == null) return;
 		try {
 			Notification updated = null;
-			final ConversationState state = sReplyState;
+			final ConversationState state = card.state;
 			if (state != null && reply != null && reply.length() > 0) {
 				synchronized (state.messages) {
 					state.messages.add(new ChatMessage(reply, System.currentTimeMillis(), true, null));
@@ -774,11 +796,12 @@ final class WeChatReplyHook {
 			if (previousReply != null) updated.actions = mergeReplyAction(updated.actions, previousReply);
 			updated.extras.putBoolean(EXTRA_SKIP_REPLY, true);
 			updated.flags |= Notification.FLAG_ONLY_ALERT_ONCE;
+			updated.flags &= ~FLAG_LIFETIME_EXTENDED_BY_DIRECT_REPLY;
 			final NotificationManager manager =
 					(NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
 			if (manager == null) return;
-			manager.notify(sReplyTag, id, updated);
-			sReplyNotification = updated;
+			manager.notify(card.tag, id, updated);
+			card.notification = updated;
 		} catch (final Throwable failure) {
 			Log.w(TAG, "reply acknowledge failed", failure);
 		}
@@ -861,11 +884,13 @@ final class WeChatReplyHook {
 		if (sProxyReceiver != null) return;
 		final BroadcastReceiver receiver = new BroadcastReceiver() {
 			@Override public void onReceive(final Context ctx, final Intent intent) {
+				// The card this button belongs to is the one the reply must be acknowledged on.
+				final int id = Integer.parseInt(intent.getData().getSchemeSpecificPart());
 				final Bundle results = RemoteInput.getResultsFromIntent(intent);
 				final String resultKey = intent.getStringExtra(EXTRA_RESULT_KEY);
 				if (results == null || resultKey == null) {
 					// A submitted reply always needs the owning card re-posted, or its spinner never stops.
-					acknowledgeReply(ctx, null);
+					acknowledgeReply(ctx, id, null);
 					return;
 				}
 				final CharSequence text = results.getCharSequence(resultKey);
@@ -873,12 +898,12 @@ final class WeChatReplyHook {
 
 				final String talker = intent.getStringExtra(EXTRA_TALKER);
 				if (talker != null) {
-					acknowledgeReply(ctx, dispatchSyntheticReply(ctx, talker, text) ? text : null);
+					acknowledgeReply(ctx, id, dispatchSyntheticReply(ctx, talker, text) ? text : null);
 					return;
 				}
 				final PendingIntent target = intent.getParcelableExtra(EXTRA_TARGET, PendingIntent.class);
 				if (target == null) {
-					acknowledgeReply(ctx, null);
+					acknowledgeReply(ctx, id, null);
 					return;
 				}
 				final Intent fill = new Intent()
@@ -888,10 +913,12 @@ final class WeChatReplyHook {
 						fill, results);
 				try {
 					target.send(ctx, 0, fill);
-					acknowledgeReply(ctx, text);
+					// WeChat takes over from here; whether it really sends is not visible from this process.
+					Log.i(TAG, "reply for card " + id + " handed to WeChat");
+					acknowledgeReply(ctx, id, text);
 				} catch (final PendingIntent.CanceledException failure) {
 					Log.w(TAG, "native reply dispatch failed", failure);
-					acknowledgeReply(ctx, null);
+					acknowledgeReply(ctx, id, null);
 				}
 			}
 		};
@@ -1073,6 +1100,21 @@ final class WeChatReplyHook {
 	}
 
 	/** Everything remembered for one WeChat conversation notification. */
+	/** A chat notification carrying our reply button. */
+	private static final class ReplyCard {
+		final int id;
+		final String tag;
+		final ConversationState state;
+		Notification notification;
+
+		ReplyCard(final int id, final String tag, final Notification notification, final ConversationState state) {
+			this.id = id;
+			this.tag = tag;
+			this.notification = notification;
+			this.state = state;
+		}
+	}
+
 	private static final class ConversationState {
 		final String key;
 		final String tag;
