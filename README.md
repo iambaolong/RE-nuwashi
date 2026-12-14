@@ -79,7 +79,16 @@ SystemUI 在应用重发同一条通知之前会一直显示回复的加载动�
 
 ## 构建
 
-需要 JDK 17 与 Android SDK（compileSdk 37）。签名材料已随仓库提供，clone 后直接构建即可：
+需要 JDK 17 与 Android SDK（compileSdk 37）。Release 构建前，在项目根目录创建本地 `keystore.properties`：
+
+```properties
+storeFile=/path/to/your-release.jks
+storePassword=密钥库密码
+keyAlias=密钥别名
+keyPassword=密钥密码
+```
+
+`storeFile` 支持绝对路径或相对于项目根目录的路径。密钥库和配置文件已加入 Git 忽略规则。
 
 ```bash
 export ANDROID_HOME=/path/to/android-sdk
@@ -88,7 +97,7 @@ export ANDROID_HOME=/path/to/android-sdk
 
 产物：`build/outputs/apk/release/RE-nuwashi-release.apk`，已签名，可直接覆盖安装已发布版本。
 
-需要换成自己的签名时，用 Gradle 属性覆盖：
+也可用 Gradle 属性覆盖本地配置：
 
 ```bash
 ./gradlew assembleRelease \
@@ -98,9 +107,7 @@ export ANDROID_HOME=/path/to/android-sdk
   -PRELEASE_KEY_PASSWORD=...
 ```
 
-或用 `-PreleaseSigningFile=/path/to/keystore.properties`（键名：`storeFile`、`storePassword`、`keyAlias`、`keyPassword`）。
-
-仓库内的签名文件是 `keystore/release.jks`（别名 `wxquickreply`），口令写在 `keystore/keystore.properties`。仓库是公开的，这意味着任何人都能签出可覆盖安装到已装本模块设备上的包，只应在自己控制的设备上使用。
+或用 `-PreleaseSigningFile=/path/to/keystore.properties` 指定属性文件，键名为 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。
 
 ## 安装与使用
 
