@@ -12,10 +12,9 @@ buildscript {
 }
 
 def releaseSigningKeys = ['RELEASE_STORE_FILE', 'RELEASE_STORE_PASSWORD', 'RELEASE_KEY_ALIAS', 'RELEASE_KEY_PASSWORD']
-// The signing material ships with the repository, so a fresh clone builds an installable release APK with no
-// extra setup. Anything passed on the command line (-PRELEASE_...) or via -PreleaseSigningFile wins over it.
+// Release signing credentials are loaded from a local, git-ignored properties file.
 def releaseSigning = releaseSigningKeys.collectEntries { key -> [(key): providers.gradleProperty(key).orNull] }
-def releaseSigningFile = providers.gradleProperty('releaseSigningFile').getOrElse('keystore/keystore.properties')
+def releaseSigningFile = providers.gradleProperty('releaseSigningFile').getOrElse('keystore.properties')
 if (file(releaseSigningFile).isFile()) {
 	def local = new Properties()
 	file(releaseSigningFile).withInputStream { local.load(it) }
@@ -37,8 +36,8 @@ android {
 		applicationId 'com.wxquickreply'
 		minSdk 33
 		targetSdk 34
-		versionCode 4
-		versionName '1.3'
+		versionCode 5
+		versionName '1.4'
 	}
 
 	compileOptions {
