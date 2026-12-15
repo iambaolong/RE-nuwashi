@@ -66,11 +66,15 @@ final class WeChatReplyHook {
 	private static final String WECHAT_REPLY_ACTION = "com.tencent.mm.permission.MM_AUTO_REPLY_MESSAGE";
 	private static final String WECHAT_USERNAME_EXTRA = "key_username";
 	private static final String WECHAT_REPLY_RECEIVER = "com.tencent.mm.plugin.auto.service.MMAutoMessageReplyReceiver";
-	/** WeChat 8.0.80/3220 wrapper around the RemoteInput results bundle. */
-	private static final String WECHAT_RESULT_HELPER = "z2.s1";
+	/** Wrapper around the RemoteInput results bundle; obfuscated name changes between releases. */
+	private static final String[] RESULT_HELPERS = {
+			"a3.s1", // 8.0.81 / 3240
+			"z2.s1", // 8.0.80 / 3220
+	};
 
 	/** WeChat obfuscates the car-mode gate holder between releases; a profile is used only if every method matches. */
 	private static final String[][] GATE_PROFILES = {
+			{"rv1.a", "b", "d", "f"},        // 8.0.81 / 3240
 			{"ys1.a", "c", "d", "b"},        // 8.0.80 / 3220
 			{"bu1.a", "c", "d", "b"},        // 8.0.80 / 3200
 			{"os1.a", "c", "d", "b"},        // 8.0.79 / 3200
@@ -286,24 +290,29 @@ final class WeChatReplyHook {
 
 	/** WeChat reads the reply text through this helper; when it yields nothing, hand it the armed text. */
 	private static void hookResultHelper(final XposedModule module, final ClassLoader loader) {
-		try {
-			final Class<?> helper = Class.forName(WECHAT_RESULT_HELPER, false, loader);
-			final Method resolve = helper.getDeclaredMethod("b", Intent.class);
-			module.hook(resolve).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
-				final Object result = chain.proceed(chain.getArgs().toArray());
-				if (result instanceof Bundle) return result;
-				final Object argument = chain.getArgs().get(0);
-				if (!(argument instanceof Intent)
-						|| !WECHAT_REPLY_ACTION.equals(((Intent) argument).getAction())) return result;
-				final String pending = takePendingReply();
-				if (pending == null) return result;
-				final Bundle injected = new Bundle();
-				injected.putCharSequence(WECHAT_REPLY_RESULT_KEY, pending);
-				return injected;
-			});
-		} catch (final Throwable failure) {
-			module.log(Log.WARN, TAG, "hook result helper failed", failure);
+		for (final String candidate : RESULT_HELPERS) {
+			try {
+				final Class<?> helper = Class.forName(candidate, false, loader);
+				final Method resolve = helper.getDeclaredMethod("b", Intent.class);
+				module.hook(resolve).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
+					final Object result = chain.proceed(chain.getArgs().toArray());
+					if (result instanceof Bundle) return result;
+					final Object argument = chain.getArgs().get(0);
+					if (!(argument instanceof Intent)
+							|| !WECHAT_REPLY_ACTION.equals(((Intent) argument).getAction())) return result;
+					final String pending = takePendingReply();
+					if (pending == null) return result;
+					final Bundle injected = new Bundle();
+					injected.putCharSequence(WECHAT_REPLY_RESULT_KEY, pending);
+					return injected;
+				});
+				module.log(Log.INFO, TAG, "result helper hooked: " + candidate);
+				return;
+			} catch (final Throwable ignored) {
+				// Try the next WeChat layout.
+			}
 		}
+		module.log(Log.WARN, TAG, "hook result helper failed");
 	}
 
 	private static void hookNotify(final XposedModule module) {
@@ -968,103 +977,127 @@ final class WeChatReplyHook {
 		return text;
 	}
 
+	/** MMKernel holder and process profile; obfuscated names change between releases. */
+	private static final String[][] KERNEL_PROFILES = {
+			{"jr0.i1", "nr0.c"}, // 8.0.81 / 3240
+			{"zp0.j1", "dq0.c"}, // 8.0.80 / 3220
+	};
+
 	/** The reply send path needs MMKernel; a headless process may never have initialised it. */
 	private static boolean ensureKernelInitialized(final Context context) {
-		try {
-			final Class<?> kernel = Class.forName("zp0.j1", false, loader());
-			final java.lang.reflect.Field instanceField = kernel.getField("m");
-			if (instanceField.get(null) != null) return true;
-			final Application application = (Application) context.getApplicationContext();
-			Object profile;
+		for (final String[] profile : KERNEL_PROFILES) {
 			try {
-				profile = Class.forName("com.tencent.mm.legacy.app.WeChatSplash", false, loader())
-						.getMethod("profile").invoke(null);
-			} catch (final Throwable failure) {
-				profile = null;
-			}
-			if (profile == null) {
-				// The splash class holds the profile only in its own class loader; rebuild the same descriptor.
-				final Class<?> profileClass = Class.forName("dq0.c", false, loader());
-				for (final java.lang.reflect.Constructor<?> constructor : profileClass.getDeclaredConstructors()) {
-					final Class<?>[] params = constructor.getParameterTypes();
-					final Object[] args = new Object[params.length];
-					boolean usable = true;
-					for (int i = 0; i < params.length; i++) {
-						if (params[i] == String.class) args[i] = application.getProcessName();
-						else if (params[i] == Application.class) args[i] = application;
-						else usable = false;
-					}
-					if (!usable) continue;
-					try {
-						constructor.setAccessible(true);
-						profile = constructor.newInstance(args);
-						break;
-					} catch (final Throwable failure) {
-						Log.w(TAG, "profile constructor " + constructor + " failed", failure);
-					}
+				final Class<?> kernel = Class.forName(profile[0], false, loader());
+				final java.lang.reflect.Field instanceField = kernel.getField("m");
+				if (instanceField.get(null) != null) return true;
+				final Application application = (Application) context.getApplicationContext();
+				final Class<?> profileClass = Class.forName(profile[1], false, loader());
+				Object processProfile;
+				try {
+					processProfile = Class.forName("com.tencent.mm.legacy.app.WeChatSplash", false, loader())
+							.getMethod("profile").invoke(null);
+				} catch (final Throwable failure) {
+					processProfile = null;
 				}
+				if (processProfile == null) {
+					// The splash class holds the profile only in its own class loader; rebuild the same descriptor.
+					processProfile = newProfile(profileClass, application);
+				}
+				if (processProfile == null) {
+					Log.w(TAG, "MMKernel init skipped: no process profile");
+					return false;
+				}
+				kernel.getMethod("h", profileClass).invoke(null, processProfile);
+				return instanceField.get(null) != null;
+			} catch (final Throwable failure) {
+				Log.w(TAG, "MMKernel init failed for " + profile[0], failure);
 			}
-			if (profile == null) {
-				Log.w(TAG, "MMKernel init skipped: no process profile");
-				return false;
-			}
-			kernel.getMethod("h", Class.forName("dq0.c", false, loader())).invoke(null, profile);
-			return instanceField.get(null) != null;
-		} catch (final Throwable failure) {
-			Log.w(TAG, "MMKernel init failed", failure);
-			return false;
 		}
+		return false;
 	}
 
+	/** Builds a process profile from a (String, Application) constructor, including inherited ones. */
+	private static Object newProfile(final Class<?> profileClass, final Application application) {
+		for (Class<?> type = profileClass; type != null && type != Object.class; type = type.getSuperclass()) {
+			for (final java.lang.reflect.Constructor<?> constructor : type.getDeclaredConstructors()) {
+				final Class<?>[] params = constructor.getParameterTypes();
+				final Object[] args = new Object[params.length];
+				boolean usable = true;
+				for (int i = 0; i < params.length; i++) {
+					if (params[i] == String.class) args[i] = application.getProcessName();
+					else if (params[i] == Application.class) args[i] = application;
+					else usable = false;
+				}
+				if (!usable) continue;
+				try {
+					constructor.setAccessible(true);
+					return constructor.newInstance(args);
+				} catch (final Throwable failure) {
+					Log.w(TAG, "profile constructor " + constructor + " failed", failure);
+				}
+			}
+		}
+		return null;
+	}
+
+	/** Feature-service manager, registry and provider; obfuscated names change between releases. */
+	private static final String[][] SERVICE_PROFILES = {
+			// manager, registry, service enum, holder enum, provider base, holder interface
+			{"dn5.n0", "ct.g", "ct.o2", "com.tencent.mm.app.m0", "dn5.y", "fn5.a"}, // 8.0.81 / 3240
+			{"fi5.n0", "us.g", "us.n2", "com.tencent.mm.app.l0", "fi5.y", "hi5.a"}, // 8.0.80 / 3220
+	};
+
 	/**
-	 * WeChat's reply receiver resolves its send service through the feature-service manager (fi5.n0), which this
+	 * WeChat's reply receiver resolves its send service through the feature-service manager, which this
 	 * process may never have initialised. Set it up the same way WeChat's own application bootstrap does.
 	 */
 	private static boolean ensureServiceManagerInitialized(final Context context) {
-		try {
-			final Class<?> manager = Class.forName("fi5.n0", false, loader());
-			final java.lang.reflect.Field readyField = manager.getDeclaredField("f");
-			readyField.setAccessible(true);
-			final boolean[] ready = (boolean[]) readyField.get(null);
-			if (ready != null && ready.length > 0 && ready[0]) return true;
-
-			final Application application = (Application) context.getApplicationContext();
-			final Class<?> registry = Class.forName("us.g", false, loader());
-			final java.lang.reflect.Field applicationField = registry.getField("c");
-			if (applicationField.get(null) == null) applicationField.set(null, application);
-			final Object[] services = (Object[]) registry.getField("a").get(null);
-			if (services != null && services.length > 0 && services[0] == null) {
-				services[0] = Class.forName("us.n2", false, loader()).getField("e").get(null);
-			}
-			final java.lang.reflect.Field holderField = registry.getField("b");
-			Object holder = holderField.get(null);
-			if (holder == null) {
-				holder = Class.forName("com.tencent.mm.app.l0", false, loader()).getField("d").get(null);
-				holderField.set(null, holder);
-			}
-
-			final Class<?> yClass = Class.forName("fi5.y", false, loader());
-			Object provider = null;
+		for (final String[] profile : SERVICE_PROFILES) {
 			try {
-				final Object lazy = Class.forName("com.tencent.mm.app.k0", false, loader()).getField("d").get(null);
-				if (lazy != null) provider = lazy.getClass().getMethod("b").invoke(lazy);
-			} catch (final Throwable failure) {
-				Log.w(TAG, "service provider unavailable", failure);
-			}
-			if (provider == null) {
-				Log.w(TAG, "service manager init skipped: no service provider");
-				return false;
-			}
+				final Class<?> manager = Class.forName(profile[0], false, loader());
+				final java.lang.reflect.Field readyField = manager.getDeclaredField("f");
+				readyField.setAccessible(true);
+				final boolean[] ready = (boolean[]) readyField.get(null);
+				if (ready != null && ready.length > 0 && ready[0]) return true;
 
-			final Class<?> holderClass = Class.forName("hi5.a", false, loader());
-			final Method initialize = manager.getDeclaredMethod("d", Application.class, yClass, holderClass);
-			initialize.invoke(null, application, provider, holder);
-			final boolean[] after = (boolean[]) readyField.get(null);
-			return after != null && after.length > 0 && after[0];
-		} catch (final Throwable failure) {
-			Log.w(TAG, "service manager init failed", failure);
-			return false;
+				final Application application = (Application) context.getApplicationContext();
+				final Class<?> registry = Class.forName(profile[1], false, loader());
+				final java.lang.reflect.Field applicationField = registry.getField("c");
+				if (applicationField.get(null) == null) applicationField.set(null, application);
+				final Object[] services = (Object[]) registry.getField("a").get(null);
+				if (services != null && services.length > 0 && services[0] == null) {
+					services[0] = Class.forName(profile[2], false, loader()).getField("e").get(null);
+				}
+				final java.lang.reflect.Field holderField = registry.getField("b");
+				Object holder = holderField.get(null);
+				if (holder == null) {
+					holder = Class.forName(profile[3], false, loader()).getField("d").get(null);
+					holderField.set(null, holder);
+				}
+
+				final Class<?> yClass = Class.forName(profile[4], false, loader());
+				Object provider = null;
+				try {
+					final Object lazy = Class.forName("com.tencent.mm.app.k0", false, loader()).getField("d").get(null);
+					if (lazy != null) provider = lazy.getClass().getMethod("b").invoke(lazy);
+				} catch (final Throwable failure) {
+					Log.w(TAG, "service provider unavailable", failure);
+				}
+				if (provider == null) {
+					Log.w(TAG, "service manager init skipped: no service provider");
+					return false;
+				}
+
+				final Class<?> holderClass = Class.forName(profile[5], false, loader());
+				final Method initialize = manager.getDeclaredMethod("d", Application.class, yClass, holderClass);
+				initialize.invoke(null, application, provider, holder);
+				final boolean[] after = (boolean[]) readyField.get(null);
+				return after != null && after.length > 0 && after[0];
+			} catch (final Throwable failure) {
+				Log.w(TAG, "service manager init failed for " + profile[0], failure);
+			}
 		}
+		return false;
 	}
 
 	/** A posted chat card plus the talker it belongs to, and whether that chat has been opened since. */

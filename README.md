@@ -2,7 +2,7 @@
 
 让微信通知栏变成「会话窗口」的 LSPosed 模块：通知里显示该会话最近的完整消息（包括自己发出的），并且可以直接在通知栏回复，回复按钮可以反复使用。
 
-> 仅经过微信 8.0.80（versionCode 3220）实测。微信内部类名随版本混淆变化，其它版本可能无法注入；注入失败时不会影响微信本身。
+> 已适配微信 8.0.81（versionCode 3240）与 8.0.80（versionCode 3220）。微信内部类名随版本混淆变化，其它版本可能无法注入；注入失败时不会影响微信本身。
 
 ## 功能
 
@@ -27,7 +27,7 @@
 
 ### 2. 回复通道：复用微信的车载回复
 
-微信只在车载模式下才在通知上挂 `CarExtender` 的回复通道。模块把车载模式开关（不同版本的混淆类，如 `ys1.a` 的 `c`/`d`/`b`）的返回值固定为 `true`，微信便会自己创建带 `RemoteInput`（结果 key 为 `key_voice_reply_text`）的回复 action。
+微信只在车载模式下才在通知上挂 `CarExtender` 的回复通道。模块把车载模式开关（不同版本的混淆类，如 8.0.81 的 `rv1.a` 的 `b`/`d`/`f`、8.0.80 的 `ys1.a` 的 `c`/`d`/`b`）的返回值固定为 `true`，微信便会自己创建带 `RemoteInput`（结果 key 为 `key_voice_reply_text`）的回复 action。
 
 随后模块用自己的 **mutable 代理 PendingIntent** 替换该 action：
 
@@ -73,9 +73,22 @@ SystemUI 在应用重发同一条通知之前会一直显示回复的加载动�
 
 | 项目 | 要求 |
 | --- | --- |
-| 微信 | 8.0.80（versionCode 3220）实测通过 |
+| 微信 | 8.0.81（versionCode 3240）、8.0.80（versionCode 3220） |
 | Android | 13 及以上（minSdk 33） |
 | 框架 | LSPosed（libxposed API 102） |
+
+### 版本适配
+
+微信每次更新都可能重命名混淆类。模块把版本相关的类名集中为几组 profile，按顺序尝试，全部方法/字段匹配才启用：
+
+| 用途 | 8.0.81 / 3240 | 8.0.80 / 3220 |
+| --- | --- | --- |
+| 车载模式开关 | `rv1.a`（`b`/`d`/`f`） | `ys1.a`（`c`/`d`/`b`） |
+| RemoteInput 结果包装 | `a3.s1` | `z2.s1` |
+| MMKernel / 进程 profile | `jr0.i1` / `nr0.c` | `zp0.j1` / `dq0.c` |
+| 服务管理器 / 注册表 / 服务枚举 / holder / provider / holder 接口 | `dn5.n0` / `ct.g` / `ct.o2` / `com.tencent.mm.app.m0` / `dn5.y` / `fn5.a` | `fi5.n0` / `us.g` / `us.n2` / `com.tencent.mm.app.l0` / `fi5.y` / `hi5.a` |
+
+新版本适配时，反编译新版微信，在 `WeChatReplyHook.java` 的 `GATE_PROFILES`、`RESULT_HELPERS`、`KERNEL_PROFILES`、`SERVICE_PROFILES` 顶部追加新条目即可。
 
 ## 构建
 
